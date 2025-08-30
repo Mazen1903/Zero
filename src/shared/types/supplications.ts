@@ -10,6 +10,17 @@ export interface Dua {
   fullReference?: string;
   repetitions?: number;
   subcategory?: string;
+  subSubCategory?: string;
+}
+
+export interface DuaSubSubCategory {
+  id: string;
+  name: string;
+  description: string;
+  icon?: string;
+  category: string;
+  duas: Dua[];
+  // ❌ NO subSubCategories here - this is the bottom level!
 }
 
 export interface DuaSubcategory {
@@ -18,10 +29,13 @@ export interface DuaSubcategory {
   description: string;
   icon: string;
   category: string;
-  duas: Dua[];
+  // Either duas directly OR subSubCategories - not both
+  duas?: Dua[];
+  subSubCategories?: DuaSubSubCategory[];
 }
 
 export interface ZikrSeries {
+  category: string;
   id: string;
   title: string;
   description: string;
@@ -36,4 +50,4 @@ export interface ZikrCategory {
   id: string;
   name: string;
   icon: string;
-} 
+}

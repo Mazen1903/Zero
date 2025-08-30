@@ -9,22 +9,47 @@ import {
   Modal,
   Dimensions,
 } from 'react-native';
-import Animated, { FadeInDown, FadeInRight } from 'react-native-reanimated';
+import Animated, { 
+  FadeInDown, 
+  FadeInRight,
+  useSharedValue, 
+  useAnimatedStyle, 
+  withSpring, 
+  withSequence,
+} from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 
 import { Colors } from '@/shared/constants/Colors';
 import { useTheme } from '@/shared/contexts/ThemeContext';
-import { ZikrSeries, ZikrCategory, DuaSubcategory } from '@/shared/types/supplications';
-import { ZIKR_SERIES, ZIKR_CATEGORIES } from '@/shared/constants/supplications';
+import { ZikrSeries, ZikrCategory, DuaSubcategory, DuaSubSubCategory, Dua } from '@/shared/types/supplications';
+import { ZIKR_SERIES } from '@/shared/constants/supplications';
 import { ExpandableText } from '@/src/components/ui/ExpandableText';
+import { CollectionTab, SupplicationSettings, ReminderModal, ReminderManagement, type SupplicationDisplaySettings } from '@/src/features/supplications/components';
+import { reminderService } from '@/shared/services/reminder.service';
 
 const { width, height } = Dimensions.get('window');
 
+// Helper function to get all duas from a sub-sub-category
+const getAllDuasFromSubSubCategory = (subSubCategory: DuaSubSubCategory): Dua[] => {
+  return subSubCategory.duas || [];
+};
+
+// Helper function to get all duas from a subcategory (handles both direct duas and sub-sub-categories)
+const getAllDuasFromSubcategory = (subcategory: DuaSubcategory): Dua[] => {
+  if (subcategory.duas && subcategory.duas.length > 0) {
+    return subcategory.duas;
+  }
+  if (subcategory.subSubCategories && subcategory.subSubCategories.length > 0) {
+    return subcategory.subSubCategories.flatMap(subsub => subsub.duas);
+  }
+  return [];
+};
+
 // Helper functions for handling mixed series (subcategories + direct duas)
-const getAllDuasFromSeries = (series: ZikrSeries): any[] => {
-  const allDuas: any[] = [];
+const getAllDuasFromSeries = (series: ZikrSeries): Dua[] => {
+  const allDuas: Dua[] = [];
   
   // Add direct duas first (if any)
   if (series.duas && series.duas.length > 0) {
@@ -33,7 +58,7 @@ const getAllDuasFromSeries = (series: ZikrSeries): any[] => {
   
   // Add duas from subcategories (if any)
   if (series.subcategories && series.subcategories.length > 0) {
-    const subcategoryDuas = series.subcategories.flatMap(subcategory => subcategory.duas);
+    const subcategoryDuas = series.subcategories.flatMap(subcategory => getAllDuasFromSubcategory(subcategory));
     allDuas.push(...subcategoryDuas);
   }
   
@@ -50,6 +75,11 @@ const hasDirectDuas = (series: ZikrSeries): boolean => {
 
 const isMixedSeries = (series: ZikrSeries): boolean => {
   return hasSubcategories(series) && hasDirectDuas(series);
+};
+
+// Helper function to check if subcategory has sub-sub-categories
+const hasSubSubCategories = (subcategory: DuaSubcategory): boolean => {
+  return !!(subcategory.subSubCategories && subcategory.subSubCategories.length > 0);
 };
 
 // Helper function to get manuscript-style colors based on theme
@@ -70,23 +100,72 @@ export default function SupplicationsScreen() {
   const { isDark } = useTheme();
   const colors = Colors[isDark ? 'dark' : 'light'];
   const manuscriptColors = getManuscriptColors(isDark, colors);
+  const [activeTab, setActiveTab] = useState<'browse' | 'collection' | 'reminders'>('browse');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [selectedSeries, setSelectedSeries] = useState<ZikrSeries | null>(null);
   const [selectedSubcategory, setSelectedSubcategory] = useState<DuaSubcategory | null>(null);
+  const [selectedSubSubCategory, setSelectedSubSubCategory] = useState<DuaSubSubCategory | null>(null);
+  const [originalSubcategory, setOriginalSubcategory] = useState<DuaSubcategory | null>(null);
   const [showSubcategories, setShowSubcategories] = useState(false);
+  const [showSubSubCategories, setShowSubSubCategories] = useState(false);
   const [zikrSessionVisible, setZikrSessionVisible] = useState(false);
   const [currentDuaIndex, setCurrentDuaIndex] = useState(0);
   const [currentCount, setCurrentCount] = useState(0);
-  const horizontalScrollRef = useRef<ScrollView>(null);
-
-
-  const filteredSeries = ZIKR_SERIES.filter((series: ZikrSeries) => {
-    const matchesCategory = selectedCategory === 'all' || series.categories.includes(selectedCategory);
-    return matchesCategory;
+  const [bookmarkedDuas, setBookmarkedDuas] = useState<Set<string>>(new Set());
+  const [isLoadingSession, setIsLoadingSession] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showReminderModal, setShowReminderModal] = useState(false);
+  const [displaySettings, setDisplaySettings] = useState({
+    showArabic: true,
+    showTransliteration: true,
+    showTranslation: true,
+    showReferences: true,
+    arabicFontSize: 24,
+    transliterationFontSize: 16,
+    translationFontSize: 16,
+    lineHeight: 1.6,
+    arabicAlignment: 'right' as 'left' | 'center' | 'right',
+    textAlignment: 'justify' as 'left' | 'center' | 'right' | 'justify',
+    fontFamily: 'System',
+    backgroundColor: 'default' as 'default' | 'sepia' | 'dark' | 'highContrast',
+    autoScroll: false,
+    highlightMode: false
   });
+  const horizontalScrollRef = useRef<ScrollView>(null);
+  
+  // Animation values for bookmark buttons
+  const bookmarkScales = useRef<{ [key: string]: any }>({});
+  
+  // Get or create animation value for a bookmark button
+  const getBookmarkScale = (duaId: string) => {
+    if (!bookmarkScales.current[duaId]) {
+      bookmarkScales.current[duaId] = useSharedValue(1);
+    }
+    return bookmarkScales.current[duaId];
+  };
 
-  const handleCategorySelect = (categoryId: string) => {
-    setSelectedCategory(categoryId);
+  const toggleBookmark = (duaId: string) => {
+    // Get animation value for this bookmark
+    const scale = getBookmarkScale(duaId);
+    
+    // Trigger smooth bounce animation
+    scale.value = withSequence(
+      withSpring(1.3, { damping: 8, stiffness: 200 }),
+      withSpring(1, { damping: 8, stiffness: 200 })
+    );
+    
+    // Haptic feedback
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    
+    setBookmarkedDuas(prev => {
+      const newBookmarksSet = new Set(prev);
+      if (newBookmarksSet.has(duaId)) {
+        newBookmarksSet.delete(duaId);
+      } else {
+        newBookmarksSet.add(duaId);
+      }
+      return newBookmarksSet;
+    });
   };
 
   const handleSeriesSelect = (series: ZikrSeries) => {
@@ -94,108 +173,237 @@ export default function SupplicationsScreen() {
       // Complex or mixed series - show subcategories (and direct duas if mixed)
       setSelectedSeries(series);
       setShowSubcategories(true);
-    } else {
-      
+    } else if (hasDirectDuas(series)) {
+      // Simple series with direct duas - start session directly
+      if (series.duas && series.duas.length > 0) {
+        // Create a temporary subcategory for direct duas
+        const tempSubcategory: DuaSubcategory = {
+          id: series.id + '-direct',
+          name: series.title,
+          description: series.description,
+          icon: series.icon,
+          category: series.categories[0] || 'General',
+          duas: series.duas
+        };
+        startZikrSession(tempSubcategory);
+      }
     }
   };
 
-  const startZikrSession = (subcategory: DuaSubcategory) => {
-    setSelectedSubcategory(subcategory);
-    setCurrentDuaIndex(0);
-    setCurrentCount(0);
-    setZikrSessionVisible(true);
+  const handleSubcategorySelect = (subcategory: DuaSubcategory) => {
+    if (hasSubSubCategories(subcategory)) {
+      // Subcategory has sub-sub-categories - show them as tabs
+      setOriginalSubcategory(subcategory);
+      setSelectedSubcategory(subcategory);
+      setShowSubSubCategories(true);
+    } else {
+      // Direct duas in subcategory - start session
+      setOriginalSubcategory(subcategory);
+      startZikrSession(subcategory);
+    }
+  };
+
+  const handleSubSubCategorySelect = (subSubCategory: DuaSubSubCategory) => {
+    // Create a temporary subcategory for the selected sub-sub-category
+    const tempSubcategory: DuaSubcategory = {
+      id: subSubCategory.id,
+      name: subSubCategory.name,
+      description: subSubCategory.description,
+      icon: 'book', // Default icon
+      category: subSubCategory.category,
+      duas: subSubCategory.duas
+    };
+    startZikrSession(tempSubcategory);
+  };
+
+  const startZikrSession = async (subcategory: DuaSubcategory) => {
+  try {
+    setIsLoadingSession(true);
+    
+    // Add more detailed logging
+    console.log('Starting session for:', subcategory.name);
+    console.log('Subcategory data:', JSON.stringify(subcategory, null, 2));
+    
+    // Get all duas from subcategory (handles both direct duas and sub-sub-categories)
+    const allDuas = getAllDuasFromSubcategory(subcategory);
+    
+    console.log('Found duas:', allDuas.length);
+    console.log('Duas data:', allDuas);
+    
+    // Validate subcategory data
+    if (!subcategory) {
+      console.error('No subcategory provided');
+      setIsLoadingSession(false);
+      return;
+    }
+    
+    if (allDuas.length === 0) {
+      console.error('No duas available in subcategory:', subcategory.name);
+      setIsLoadingSession(false);
+      return;
+    }
+    
+    // Validate each dua has required fields
+    const invalidDuas = allDuas.filter(dua => !dua.arabic && !dua.translation && !dua.transliteration);
+    if (invalidDuas.length > 0) {
+      console.warn('Found duas with missing content:', invalidDuas);
+    }
+      
+      // Reset state immediately
+      setCurrentDuaIndex(0);
+      setCurrentCount(0);
+      setSelectedSubcategory(subcategory);
+      
+      // Small delay to ensure state is set properly before showing modal
+      await new Promise(resolve => setTimeout(resolve, 200));
+      
+      setZikrSessionVisible(true);
+      setIsLoadingSession(false);
+    } catch (error) {
+      console.error('Error starting zikr session:', error);
+      setIsLoadingSession(false);
+    }
   };
 
   const closeZikrSession = () => {
-    setZikrSessionVisible(false);
-    setSelectedSubcategory(null);
-    setCurrentDuaIndex(0);
-    setCurrentCount(0);
+    try {
+      setZikrSessionVisible(false);
+      
+      // Delay clearing state to prevent crashes during modal close
+      setTimeout(() => {
+        // Return to the original subcategory context instead of clearing everything
+        if (originalSubcategory && hasSubSubCategories(originalSubcategory)) {
+          // Return to sub-sub-categories view (Home subcategory)
+          setSelectedSubcategory(originalSubcategory);
+          setShowSubSubCategories(true);
+          setShowSubcategories(true); // Keep subcategories view active
+        } else {
+          // Return to subcategories view
+          setSelectedSubcategory(null);
+          setShowSubSubCategories(false);
+        }
+        setCurrentDuaIndex(0);
+        setCurrentCount(0);
+      }, 300);
+    } catch (error) {
+      console.error('Error closing zikr session:', error);
+    }
   };
 
   const goBackToSeries = () => {
     setShowSubcategories(false);
+    setShowSubSubCategories(false);
     setSelectedSeries(null);
+    setSelectedSubcategory(null);
+    setSelectedSubSubCategory(null);
+    setOriginalSubcategory(null);
+  };
+
+  const goBackToSubcategories = () => {
+    setShowSubSubCategories(false);
+    setSelectedSubSubCategory(null);
+    setOriginalSubcategory(null);
+    // DON'T clear selectedSubcategory here - keep it for rendering the subcategories
   };
 
   const incrementCount = () => {
-    if (!selectedSubcategory) return;
-
-    const currentDua = selectedSubcategory.duas[currentDuaIndex];
-    const newCount = currentCount + 1;
-
-    if (newCount >= (currentDua.repetitions || 1)) {
-      // Move to next dua
-      if (currentDuaIndex < selectedSubcategory.duas.length - 1) {
-        // Completed current dhikr, moving to next
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        const nextIndex = currentDuaIndex + 1;
-        setCurrentDuaIndex(nextIndex);
-        setCurrentCount(0);
-        // Auto-scroll to next page
-        horizontalScrollRef.current?.scrollTo({
-          x: nextIndex * width,
-          animated: true
-        });
-      } else {
-        // Session complete - stronger celebration feedback
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        setTimeout(() => {
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        }, 200);
-        closeZikrSession();
+    try {
+      if (!selectedSubcategory) {
+        console.warn('No subcategory available');
+        return;
       }
-    } else {
-      // Regular count increment - light tap feedback
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      setCurrentCount(newCount);
+      
+      const allDuas = getAllDuasFromSubcategory(selectedSubcategory);
+      
+      if (allDuas.length === 0) {
+        console.warn('No duas available');
+        return;
+      }
+      
+      if (currentDuaIndex >= allDuas.length) {
+        console.warn('Current dua index out of bounds');
+        return;
+      }
+
+      const currentDua = allDuas[currentDuaIndex];
+      if (!currentDua) {
+        console.warn('Current dua not found');
+        return;
+      }
+      
+      const newCount = currentCount + 1;
+      const targetRepetitions = currentDua.repetitions || 1;
+
+      if (newCount >= targetRepetitions) {
+        // Move to next dua
+        if (currentDuaIndex < allDuas.length - 1) {
+          // Completed current dhikr, moving to next
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          const nextIndex = currentDuaIndex + 1;
+          setCurrentDuaIndex(nextIndex);
+          setCurrentCount(0);
+          
+          // Safe auto-scroll with error handling
+          setTimeout(() => {
+            try {
+              horizontalScrollRef.current?.scrollTo({
+                x: nextIndex * width,
+                animated: true
+              });
+            } catch (scrollError) {
+              console.warn('Error auto-scrolling:', scrollError);
+            }
+          }, 100);
+        } else {
+          // Session complete - stronger celebration feedback
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          setTimeout(() => {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          }, 200);
+          closeZikrSession();
+        }
+      } else {
+        // Regular count increment - light tap feedback
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        setCurrentCount(newCount);
+      }
+    } catch (error) {
+      console.error('Error incrementing count:', error);
     }
   };
 
   const handlePageChange = (event: any) => {
-    const pageIndex = Math.round(event.nativeEvent.contentOffset.x / width);
-    if (pageIndex !== currentDuaIndex && pageIndex >= 0 && pageIndex < (selectedSubcategory?.duas.length || 0)) {
-      setCurrentDuaIndex(pageIndex);
-      setCurrentCount(0); // Reset counter when manually swiping to different dua
-      // Light haptic feedback for manual swipe
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      if (!event?.nativeEvent?.contentOffset || !selectedSubcategory) {
+        return;
+      }
+      
+      const allDuas = getAllDuasFromSubcategory(selectedSubcategory);
+      
+      const pageIndex = Math.round(event.nativeEvent.contentOffset.x / width);
+      const maxIndex = allDuas.length - 1;
+      
+      if (pageIndex !== currentDuaIndex && pageIndex >= 0 && pageIndex <= maxIndex && allDuas[pageIndex]) {
+        setCurrentDuaIndex(pageIndex);
+        setCurrentCount(0); // Reset counter when manually swiping to different dua
+        // Light haptic feedback for manual swipe
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+    } catch (error) {
+      console.error('Error handling page change:', error);
     }
   };
-
-  const CategoryButton = ({ category, isSelected }: { category: ZikrCategory, isSelected: boolean }) => (
-    <TouchableOpacity
-      style={[
-        styles.categoryButton,
-        {
-          backgroundColor: isSelected ? manuscriptColors.brown : manuscriptColors.parchment,
-          borderColor: manuscriptColors.border,
-          borderWidth: 1
-        }
-      ]}
-      onPress={() => handleCategorySelect(category.id)}
-    >
-      <Ionicons
-        name={category.icon as any}
-        size={20}
-        color={isSelected ? manuscriptColors.parchment : manuscriptColors.brown}
-      />
-      <Text style={[
-        styles.categoryText,
-        { color: isSelected ? manuscriptColors.parchment : manuscriptColors.brown }
-      ]}>
-        {category.name}
-      </Text>
-    </TouchableOpacity>
-  );
 
   const SeriesCard = ({ series }: { series: ZikrSeries }) => {
     const totalDuas = getAllDuasFromSeries(series).length;
     const hasSubcats = hasSubcategories(series);
+    const hasDirect = hasDirectDuas(series);
     
     return (
       <TouchableOpacity
         style={styles.manuscriptCard}
         onPress={() => handleSeriesSelect(series)}
+        disabled={totalDuas === 0}
       >
         <LinearGradient
           colors={[manuscriptColors.parchment, manuscriptColors.darkParchment]}
@@ -215,7 +423,9 @@ export default function SupplicationsScreen() {
                 <Text style={[styles.duaReference, { color: manuscriptColors.brown }]}>
                   {hasSubcats 
                     ? `${series.subcategories?.length || 0} categories • ${totalDuas} duas`
-                    : `${totalDuas} duas`
+                    : hasDirect 
+                      ? `${totalDuas} duas`
+                      : 'No content available'
                   }
                 </Text>
               </View>
@@ -227,36 +437,139 @@ export default function SupplicationsScreen() {
     );
   };
 
-  const SubcategoryCard = ({ subcategory }: { subcategory: DuaSubcategory }) => (
-    <TouchableOpacity
-      style={styles.manuscriptCard}
-      onPress={() => startZikrSession(subcategory)}
-    >
-      <LinearGradient
-        colors={[manuscriptColors.parchment, manuscriptColors.darkParchment]}
-        style={styles.cardGradient}
+  const SubcategoryCard = ({ subcategory }: { subcategory: DuaSubcategory }) => {
+    const isBookmarked = bookmarkedDuas.has(subcategory.id);
+    const scale = getBookmarkScale(subcategory.id);
+    const allDuas = getAllDuasFromSubcategory(subcategory);
+    const hasSubSubs = hasSubSubCategories(subcategory);
+    
+    const animatedStyle = useAnimatedStyle(() => ({
+      transform: [{ scale: scale.value }]
+    }));
+    
+    const handleBookmark = () => {
+      toggleBookmark(subcategory.id);
+    };
+    
+    return (
+      <TouchableOpacity
+        style={styles.manuscriptCard}
+        onPress={() => handleSubcategorySelect(subcategory)}
+        disabled={isLoadingSession}
       >
-        <View style={[styles.cardBorder, { borderColor: manuscriptColors.border }]}>
-          <View style={styles.duaHeader}>
-            <Text style={[styles.duaTitle, { color: manuscriptColors.ink }]}>{subcategory.name}</Text>
-            <Ionicons name={subcategory.icon as any} size={20} color={manuscriptColors.brown} />
-          </View>
-          <Text style={[styles.duaTranslation, { color: manuscriptColors.lightInk }]} numberOfLines={2}>
-            {subcategory.description}
-          </Text>
-          <View style={styles.duaFooter}>
-            <View style={styles.duaFooterLeft}>
-              <Ionicons name="book" size={12} color={manuscriptColors.brown} />
-              <Text style={[styles.duaReference, { color: manuscriptColors.brown }]}>
-                {subcategory.duas.length} duas
-              </Text>
+        <LinearGradient
+          colors={[manuscriptColors.parchment, manuscriptColors.darkParchment]}
+          style={styles.cardGradient}
+        >
+          <View style={[styles.cardBorder, { borderColor: manuscriptColors.border }]}>
+            <View style={styles.duaHeader}>
+              <Text style={[styles.duaTitle, { color: manuscriptColors.ink }]}>{subcategory.name}</Text>
+              <View style={styles.headerIcons}>
+                <Animated.View style={animatedStyle}>
+                  <TouchableOpacity
+                    style={[styles.bookmarkButtonCard, {
+                      backgroundColor: isBookmarked 
+                        ? manuscriptColors.brown + '20' 
+                        : manuscriptColors.border + '30',
+                      borderColor: manuscriptColors.border,
+                    }]}
+                    onPress={handleBookmark}
+                  >
+                    <Ionicons 
+                      name={isBookmarked ? "bookmark" : "bookmark-outline"} 
+                      size={16} 
+                      color={isBookmarked ? manuscriptColors.brown : manuscriptColors.lightInk} 
+                    />
+                  </TouchableOpacity>
+                </Animated.View>
+                <Ionicons name={subcategory.icon as any} size={20} color={manuscriptColors.brown} />
+              </View>
             </View>
-            <Ionicons name="chevron-forward" size={16} color={manuscriptColors.brown} />
+            <Text style={[styles.duaTranslation, { color: manuscriptColors.lightInk }]} numberOfLines={2}>
+              {subcategory.description}
+            </Text>
+            <View style={styles.duaFooter}>
+              <View style={styles.duaFooterLeft}>
+                <Ionicons name="book" size={12} color={manuscriptColors.brown} />
+                <Text style={[styles.duaReference, { color: manuscriptColors.brown }]}>
+                  {hasSubSubs 
+                    ? `${subcategory.subSubCategories?.length || 0} sections • ${allDuas.length} duas`
+                    : `${allDuas.length} duas`
+                  }
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={manuscriptColors.brown} />
+            </View>
           </View>
-        </View>
-      </LinearGradient>
-    </TouchableOpacity>
-  );
+        </LinearGradient>
+      </TouchableOpacity>
+    );
+  };
+
+  const SubSubCategoryCard = ({ subSubCategory }: { subSubCategory: DuaSubSubCategory }) => {
+    const isBookmarked = bookmarkedDuas.has(subSubCategory.id);
+    const scale = getBookmarkScale(subSubCategory.id);
+    const allDuas = getAllDuasFromSubSubCategory(subSubCategory);
+    
+    const animatedStyle = useAnimatedStyle(() => ({
+      transform: [{ scale: scale.value }]
+    }));
+    
+    const handleBookmark = () => {
+      toggleBookmark(subSubCategory.id);
+    };
+    
+    return (
+      <TouchableOpacity
+        style={styles.manuscriptCard}
+        onPress={() => handleSubSubCategorySelect(subSubCategory)}
+        disabled={isLoadingSession}
+      >
+        <LinearGradient
+          colors={[manuscriptColors.parchment, manuscriptColors.darkParchment]}
+          style={styles.cardGradient}
+        >
+          <View style={[styles.cardBorder, { borderColor: manuscriptColors.border }]}>
+            <View style={styles.duaHeader}>
+              <Text style={[styles.duaTitle, { color: manuscriptColors.ink }]}>{subSubCategory.name}</Text>
+              <View style={styles.headerIcons}>
+                <Animated.View style={animatedStyle}>
+                  <TouchableOpacity
+                    style={[styles.bookmarkButtonCard, {
+                      backgroundColor: isBookmarked 
+                        ? manuscriptColors.brown + '20' 
+                        : manuscriptColors.border + '30',
+                      borderColor: manuscriptColors.border,
+                    }]}
+                    onPress={handleBookmark}
+                  >
+                    <Ionicons 
+                      name={isBookmarked ? "bookmark" : "bookmark-outline"} 
+                      size={16} 
+                      color={isBookmarked ? manuscriptColors.brown : manuscriptColors.lightInk} 
+                    />
+                  </TouchableOpacity>
+                </Animated.View>
+                <Ionicons name="home" size={20} color={manuscriptColors.brown} />
+              </View>
+            </View>
+            <Text style={[styles.duaTranslation, { color: manuscriptColors.lightInk }]} numberOfLines={2}>
+              {subSubCategory.description}
+            </Text>
+            <View style={styles.duaFooter}>
+              <View style={styles.duaFooterLeft}>
+                <Ionicons name="book" size={12} color={manuscriptColors.brown} />
+                <Text style={[styles.duaReference, { color: manuscriptColors.brown }]}>
+                  {allDuas.length} duas
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={manuscriptColors.brown} />
+            </View>
+          </View>
+        </LinearGradient>
+      </TouchableOpacity>
+    );
+  };
 
   // Spiral binding component
   const SpiralBinding = () => (
@@ -286,66 +599,199 @@ export default function SupplicationsScreen() {
           </View>
         </Animated.View>
 
-        {/* Categories */}
-        <Animated.View entering={FadeInDown.delay(300)} style={styles.categoriesSection}>
-          <Text style={[styles.sectionTitle, { color: manuscriptColors.brown }]}>CATEGORIES</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.categoriesScroll}>
-            {ZIKR_CATEGORIES.map((category: ZikrCategory, index: number) => (
-              <Animated.View key={category.id} entering={FadeInRight.delay(300 + index * 100)}>
-                <CategoryButton
-                  category={category}
-                  isSelected={selectedCategory === category.id}
-                />
-              </Animated.View>
-            ))}
-          </ScrollView>
-        </Animated.View>
-
-        {/* Zikr Series List or Subcategories */}
-        {!showSubcategories ? (
-          <Animated.View entering={FadeInDown.delay(600)} style={styles.supplicationsSection}>
-            <Text style={[styles.sectionTitle, { color: manuscriptColors.brown }]}>
-              ZIKR SERIES ({filteredSeries.length})
-            </Text>
-            {filteredSeries.map((series: ZikrSeries, index: number) => (
-              <Animated.View key={series.id} entering={FadeInDown.delay(700 + index * 100)}>
-                <SeriesCard series={series} />
-              </Animated.View>
-            ))}
-            {filteredSeries.length === 0 && (
-              <View style={styles.emptyState}>
-                <Ionicons name="book" size={48} color={manuscriptColors.lightInk} />
-                <Text style={[styles.emptyStateText, { color: manuscriptColors.lightInk }]}>
-                  No zikr series in this category
-                </Text>
-              </View>
-            )}
-          </Animated.View>
-        ) : (
-          <Animated.View entering={FadeInDown.delay(300)} style={styles.supplicationsSection}>
-            {/* Back Button */}
+        {/* Tab Navigation */}
+        <Animated.View entering={FadeInDown.delay(200)} style={styles.tabNavigation}>
+          <View style={[styles.tabContainer, { backgroundColor: manuscriptColors.darkParchment, borderColor: manuscriptColors.border }]}>
             <TouchableOpacity
-              style={[styles.backButton, {
-                backgroundColor: manuscriptColors.parchment,
-                borderColor: manuscriptColors.border
-              }]}
-              onPress={goBackToSeries}
+              style={[
+                styles.tabButton,
+                activeTab === 'browse' && [styles.activeTabButton, { backgroundColor: manuscriptColors.brown }],
+                { flex: 1 }
+              ]}
+              onPress={() => setActiveTab('browse')}
             >
-              <Ionicons name="chevron-back" size={20} color={manuscriptColors.brown} />
-              <Text style={[styles.backButtonText, { color: manuscriptColors.brown }]}>
-                Back to Series
+              <Ionicons 
+                name="library" 
+                size={16} 
+                color={activeTab === 'browse' ? '#FFFFFF' : manuscriptColors.lightInk} 
+              />
+              <Text style={[
+                styles.tabButtonText,
+                { color: activeTab === 'browse' ? '#FFFFFF' : manuscriptColors.lightInk }
+              ]}>
+                Browse
               </Text>
             </TouchableOpacity>
+            
+            <TouchableOpacity
+              style={[
+                styles.tabButton,
+                activeTab === 'collection' && [styles.activeTabButton, { backgroundColor: manuscriptColors.brown }],
+                { flex: 1 }
+              ]}
+              onPress={() => setActiveTab('collection')}
+            >
+              <Ionicons 
+                name="bookmark" 
+                size={16} 
+                color={activeTab === 'collection' ? '#FFFFFF' : manuscriptColors.lightInk} 
+              />
+              <View style={styles.tabButtonContent}>
+                <Text style={[
+                  styles.tabButtonText,
+                  { color: activeTab === 'collection' ? '#FFFFFF' : manuscriptColors.lightInk }
+                ]}>
+                  Collection
+                </Text>
+                {bookmarkedDuas.size > 0 && (
+                  <View style={[
+                    styles.collectionCounter,
+                    { 
+                      backgroundColor: activeTab === 'collection' 
+                        ? 'rgba(255,255,255,0.3)' 
+                        : manuscriptColors.brown + '20',
+                      borderColor: activeTab === 'collection' 
+                        ? 'rgba(255,255,255,0.5)' 
+                        : manuscriptColors.brown + '40'
+                    }
+                  ]}>
+                    <Text style={[
+                      styles.collectionCounterText,
+                      { 
+                        color: activeTab === 'collection' 
+                          ? '#FFFFFF' 
+                          : manuscriptColors.brown 
+                      }
+                    ]}>
+                      {bookmarkedDuas.size}
+                    </Text>
+                  </View>
+                )}
+              </View>
+            </TouchableOpacity>
+            
+            <TouchableOpacity
+              style={[
+                styles.tabButton,
+                activeTab === 'reminders' && [styles.activeTabButton, { backgroundColor: manuscriptColors.brown }],
+                { flex: 1 }
+              ]}
+              onPress={() => setActiveTab('reminders')}
+            >
+              <Ionicons 
+                name="alarm" 
+                size={16} 
+                color={activeTab === 'reminders' ? '#FFFFFF' : manuscriptColors.lightInk} 
+              />
+              <Text style={[
+                styles.tabButtonText,
+                { color: activeTab === 'reminders' ? '#FFFFFF' : manuscriptColors.lightInk }
+              ]}>
+                Reminders
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </Animated.View>
 
-            <Text style={[styles.sectionTitle, { color: manuscriptColors.brown }]}>
-              {selectedSeries?.title ? `${selectedSeries.title.toUpperCase()} CATEGORIES` : 'CATEGORIES'}
-            </Text>
-            {selectedSeries?.subcategories?.map((subcategory: DuaSubcategory, index: number) => (
-              <Animated.View key={subcategory.id} entering={FadeInDown.delay(400 + index * 100)}>
-                <SubcategoryCard subcategory={subcategory} />
-              </Animated.View>
-            ))}
-          </Animated.View>
+        {/* Tab Content */}
+        {activeTab === 'browse' ? (
+          !showSubcategories ? (
+            /* Zikr Series List */
+            <Animated.View entering={FadeInDown.delay(300)} style={styles.supplicationsSection}>
+              <Text style={[styles.sectionTitle, { color: manuscriptColors.brown }]}>
+                ZIKR SERIES ({ZIKR_SERIES.length})
+              </Text>
+              {ZIKR_SERIES.map((series: ZikrSeries, index: number) => (
+                <Animated.View key={series.id} entering={FadeInDown.delay(400 + index * 100)}>
+                  <SeriesCard series={series} />
+                </Animated.View>
+              ))}
+            </Animated.View>
+          ) : !showSubSubCategories ? (
+            /* Subcategories View */
+            <Animated.View entering={FadeInDown.delay(300)} style={styles.supplicationsSection}>
+              {/* Back Button */}
+              <TouchableOpacity
+                style={[styles.backButton, {
+                  backgroundColor: manuscriptColors.parchment,
+                  borderColor: manuscriptColors.border
+                }]}
+                onPress={goBackToSeries}
+              >
+                <Ionicons name="chevron-back" size={20} color={manuscriptColors.brown} />
+                <Text style={[styles.backButtonText, { color: manuscriptColors.brown }]}>
+                  Back to Series
+                </Text>
+              </TouchableOpacity>
+
+              <Text style={[styles.sectionTitle, { color: manuscriptColors.brown }]}>
+                {selectedSeries?.title ? `${selectedSeries.title.toUpperCase()} CATEGORIES` : 'CATEGORIES'}
+              </Text>
+              {selectedSeries?.subcategories?.map((subcategory: DuaSubcategory, index: number) => (
+                <Animated.View key={subcategory.id} entering={FadeInDown.delay(400 + index * 100)}>
+                  <SubcategoryCard subcategory={subcategory} />
+                </Animated.View>
+              ))}
+            </Animated.View>
+          ) : (
+            /* Sub-Sub-Categories View */
+            <Animated.View entering={FadeInDown.delay(300)} style={styles.supplicationsSection}>
+              {/* Back Button */}
+              <TouchableOpacity
+                style={[styles.backButton, {
+                  backgroundColor: manuscriptColors.parchment,
+                  borderColor: manuscriptColors.border
+                }]}
+                onPress={goBackToSubcategories}
+              >
+                <Ionicons name="chevron-back" size={20} color={manuscriptColors.brown} />
+                <Text style={[styles.backButtonText, { color: manuscriptColors.brown }]}>
+                  Back to {selectedSubcategory?.name}
+                </Text>
+              </TouchableOpacity>
+
+              <Text style={[styles.sectionTitle, { color: manuscriptColors.brown }]}>
+                {selectedSubcategory?.name ? `${selectedSubcategory.name.toUpperCase()} SECTIONS` : 'SECTIONS'}
+              </Text>
+              {selectedSubcategory?.subSubCategories?.map((subSubCategory: DuaSubSubCategory, index: number) => (
+                <Animated.View key={subSubCategory.id} entering={FadeInDown.delay(400 + index * 100)}>
+                  <SubSubCategoryCard subSubCategory={subSubCategory} />
+                </Animated.View>
+              ))}
+            </Animated.View>
+          )
+        ) : activeTab === 'collection' ? (
+          /* Collection Tab */
+          <CollectionTab
+            manuscriptColors={manuscriptColors}
+            bookmarkedDuas={Array.from(bookmarkedDuas)}
+            onRemoveBookmark={toggleBookmark}
+            onOpenSubcategory={(subcategory) => {
+              setOriginalSubcategory(subcategory); // ✅ Set the context
+              startZikrSession(subcategory);
+            }}
+            onOpenSubSubcategory={(subSubcategory, parentSubcategory) => {
+              // ✅ FIXED: Proper implementation instead of throwing error
+              console.log('CollectionTab: Opening sub-sub-category:', subSubcategory.name, 'from parent:', parentSubcategory.name);
+              
+              // Create a temporary subcategory for the selected sub-sub-category
+              const tempSubcategory: DuaSubcategory = {
+                id: subSubcategory.id,
+                name: subSubcategory.name,
+                description: subSubcategory.description,
+                icon: 'book',
+                category: subSubcategory.category,
+                duas: subSubcategory.duas
+              };
+              
+              // Set the original subcategory context for proper navigation
+              setOriginalSubcategory(parentSubcategory);
+              startZikrSession(tempSubcategory);
+            }}
+          />
+        ) : (
+          /* Reminders Tab */
+          <ReminderManagement manuscriptColors={manuscriptColors} />
         )}
       </ScrollView>
 
@@ -356,177 +802,306 @@ export default function SupplicationsScreen() {
         visible={zikrSessionVisible}
         onRequestClose={closeZikrSession}
       >
-        <LinearGradient
-          colors={[manuscriptColors.parchment, manuscriptColors.darkParchment]}
-          style={styles.manuscriptContainer}
-        >
-          <SafeAreaView style={styles.manuscriptSafeArea}>
-            {/* Spiral Binding */}
-            <SpiralBinding />
+        {isLoadingSession ? (
+          <View style={[styles.loadingContainer, { backgroundColor: manuscriptColors.parchment }]}>
+            <Text style={[styles.loadingText, { color: manuscriptColors.ink }]}>
+              Loading supplications...
+            </Text>
+          </View>
+        ) : (
+          <LinearGradient
+            colors={[manuscriptColors.parchment, manuscriptColors.darkParchment]}
+            style={styles.manuscriptContainer}
+          >
+            <SafeAreaView style={styles.manuscriptSafeArea}>
+              {/* Spiral Binding */}
+              <SpiralBinding />
 
-            {/* Manuscript Header */}
-            <View style={[styles.manuscriptHeader, { borderBottomColor: manuscriptColors.border }]}>
-              <TouchableOpacity
-                style={[styles.closeButton, {
-                  backgroundColor: manuscriptColors.parchment,
-                  borderColor: manuscriptColors.border
-                }]}
-                onPress={closeZikrSession}
-              >
-                <Ionicons name="chevron-back" size={24} color={manuscriptColors.brown} />
-              </TouchableOpacity>
+              {/* Manuscript Header */}
+              <View style={[styles.manuscriptHeader, { borderBottomColor: manuscriptColors.border }]}>
+                <TouchableOpacity
+                  style={[styles.closeButton, {
+                    backgroundColor: manuscriptColors.parchment,
+                    borderColor: manuscriptColors.border
+                  }]}
+                  onPress={closeZikrSession}
+                >
+                  <Ionicons name="chevron-back" size={24} color={manuscriptColors.brown} />
+                </TouchableOpacity>
 
-              <View style={styles.titleContainer}>
-                <Text style={[styles.manuscriptTitle, { color: manuscriptColors.ink }]}>
-                  {selectedSubcategory?.name || 'دعاء'}
-                </Text>
-                <Text style={[styles.manuscriptSubtitle, { color: manuscriptColors.lightInk }]}>
-                  {selectedSubcategory?.duas[currentDuaIndex]?.title || ''}
-                </Text>
-              </View>
-            </View>
-
-            {/* Manuscript Content - Horizontal Swiping */}
-            {selectedSubcategory && selectedSubcategory.duas && selectedSubcategory.duas.length > 0 && (
-              <ScrollView
-                ref={horizontalScrollRef}
-                horizontal
-                pagingEnabled
-                showsHorizontalScrollIndicator={false}
-                onMomentumScrollEnd={handlePageChange}
-                style={styles.horizontalScrollView}
-                contentOffset={{ x: currentDuaIndex * width, y: 0 }}
-              >
-                {selectedSubcategory.duas.map((dua, index) => (
-                  <ScrollView
-                    key={index}
-                    style={[styles.manuscriptScrollView, { width }]}
-                    contentContainerStyle={styles.manuscriptContent}
-                    showsVerticalScrollIndicator={false}
-                  >
-                    <TouchableOpacity
-                      style={styles.tappableContent}
-                      onPress={index === currentDuaIndex ? incrementCount : undefined}
-                      activeOpacity={index === currentDuaIndex ? 0.8 : 1}
-                    >
-                      {/* Arabic Text */}
-                      <View style={styles.arabicSection}>
-                        <Text style={[styles.manuscriptArabic, { color: manuscriptColors.ink }]}>
-                          {dua.arabic || ''}
-                        </Text>
-                      </View>
-
-                      {/* Divider */}
-                      <View style={[styles.manuscriptDivider, { backgroundColor: manuscriptColors.border }]} />
-
-                      {/* Transliteration */}
-                      <View style={styles.textSection}>
-                        <Text style={[styles.manuscriptTransliteration, { color: manuscriptColors.lightInk }]}>
-                          {dua.transliteration || ''}
-                        </Text>
-                      </View>
-
-                      {/* Translation */}
-                      <View style={styles.textSection}>
-                        <Text style={[styles.manuscriptTranslation, { color: manuscriptColors.lightInk }]}>
-                          {dua.translation || ''}
-                        </Text>
-                      </View>
-
-                      {/* Reference */}
-                      <View style={[styles.referenceSection, { borderTopColor: manuscriptColors.border }]}>
-                        {(dua.fullReference && (dua.id === '1-2' || dua.id === '2-1' || dua.id === '2-2' || dua.id === '2-6' || dua.id === '2-8')) ? (
-                          <ExpandableText
-                            text={`Reference: ${dua.reference || ''}\n\n${dua.fullReference}`}
-                            numberOfLines={2}
-                            style={[styles.manuscriptReference, { color: manuscriptColors.brown }]}
-                            expandStyle={[styles.manuscriptReference, { color: manuscriptColors.brown }]}
-                            buttonStyle={[styles.learnMoreButton, {
-                              backgroundColor: manuscriptColors.brown + '15',
-                              borderColor: manuscriptColors.brown + '30'
-                            }]}
-                            textAlign="left"
-                          />
-                        ) : (
-                          <Text style={[styles.manuscriptReference, { color: manuscriptColors.brown }]}>
-                            {dua.reference || ''}
-                          </Text>
-                        )}
-                      </View>
-                    </TouchableOpacity>
-                  </ScrollView>
-                ))}
-              </ScrollView>
-            )}
-
-            {/* Navigation Indicator */}
-            {selectedSubcategory && (
-              <View style={styles.swipeIndicatorContainer}>
-                {selectedSubcategory.duas.length > 1 && (
-                  <View style={styles.swipeDotsContainer}>
-                    {selectedSubcategory.duas.map((_, index) => (
-                      <View
-                        key={index}
-                        style={[
-                          styles.swipeDot,
-                          {
-                            backgroundColor: index === currentDuaIndex
-                              ? manuscriptColors.brown
-                              : manuscriptColors.border
-                          }
-                        ]}
-                      />
-                    ))}
-                  </View>
-                )}
-                <Text style={[styles.swipeHint, { color: manuscriptColors.lightInk }]}>
-                  {selectedSubcategory.duas.length > 1
-                    ? 'Swipe left/right to navigate • Tap anywhere to count'
-                    : 'Tap anywhere on the screen to count'
-                  }
-                </Text>
-              </View>
-            )}
-
-            {/* Islamic Counter */}
-            <View style={[styles.islamicCounterContainer, { borderTopColor: manuscriptColors.border }]}>
-              {/* Counter Info Row */}
-              <View style={styles.counterInfoRow}>
-                <View style={[styles.counterLabelContainer, {
-                  backgroundColor: manuscriptColors.parchment + '80',
-                  borderColor: manuscriptColors.border
-                }]}>
-                  <Text style={[styles.counterLabelText, { color: manuscriptColors.brown }]}>
-                    Dhikr {currentDuaIndex + 1} of {selectedSubcategory?.duas.length || 1}
+                <View style={styles.titleContainer}>
+                  <Text style={[styles.manuscriptTitle, { color: manuscriptColors.ink }]}>
+                    {selectedSubcategory?.name || 'دعاء'}
                   </Text>
+                  {selectedSubcategory && (
+                    <Text style={[styles.manuscriptSubtitle, { color: manuscriptColors.lightInk }]}>
+                      {getAllDuasFromSubcategory(selectedSubcategory)[currentDuaIndex]?.title || ''}
+                    </Text>
+                  )}
                 </View>
 
                 <TouchableOpacity
-                  style={styles.islamicCounterButton}
-                  onPress={incrementCount}
+                  style={[styles.settingsButton, {
+                    backgroundColor: manuscriptColors.parchment,
+                    borderColor: manuscriptColors.border
+                  }]}
+                  onPress={() => setShowSettings(true)}
                 >
-                  <LinearGradient
-                    colors={[manuscriptColors.gold, manuscriptColors.darkGold]}
-                    style={[styles.counterButtonGradient, { borderColor: manuscriptColors.brown }]}
-                  >
-                    <Text style={[styles.counterButtonText, { color: manuscriptColors.ink }]}>
-                      {currentCount + 1}
-                    </Text>
-                  </LinearGradient>
+                  <Ionicons name="settings" size={20} color={manuscriptColors.brown} />
                 </TouchableOpacity>
-
-                <View style={[styles.counterLabelContainer, {
-                  backgroundColor: manuscriptColors.parchment + '80',
-                  borderColor: manuscriptColors.border
-                }]}>
-                  <Text style={[styles.counterLabelText, { color: manuscriptColors.brown }]}>
-                    {selectedSubcategory?.duas[currentDuaIndex]?.repetitions === 1 ? 'Once' : `${selectedSubcategory?.duas[currentDuaIndex]?.repetitions || 1} times`}
-                  </Text>
-                </View>
+                
+                <TouchableOpacity
+                  style={[styles.settingsButton, {
+                    backgroundColor: manuscriptColors.parchment,
+                    borderColor: manuscriptColors.border
+                  }]}
+                  onPress={() => setShowReminderModal(true)}
+                >
+                  <Ionicons name="alarm" size={20} color={manuscriptColors.brown} />
+                </TouchableOpacity>
               </View>
-            </View>
-          </SafeAreaView>
-        </LinearGradient>
+
+              {/* Manuscript Content - Horizontal Swiping */}
+              {selectedSubcategory && (
+                (() => {
+                  const allDuas = getAllDuasFromSubcategory(selectedSubcategory);
+                  // Add loading protection
+    if (isLoadingSession || allDuas.length === 0) {
+      return (
+        <View style={[styles.loadingContainer, { backgroundColor: manuscriptColors.parchment }]}>
+          <Text style={[styles.loadingText, { color: manuscriptColors.ink }]}>
+            Loading supplications...
+          </Text>
+        </View>
+      );
+    }
+                  return allDuas.length > 0 ? (
+                    <ScrollView
+                      ref={horizontalScrollRef}
+                      horizontal
+                      pagingEnabled
+                      showsHorizontalScrollIndicator={false}
+                      onMomentumScrollEnd={handlePageChange}
+                      style={styles.horizontalScrollView}
+                      contentOffset={{ x: currentDuaIndex * width, y: 0 }}
+                      bounces={false}
+                      decelerationRate="fast"
+                    >
+                      {allDuas.map((dua, index) => (
+                        <ScrollView
+                          key={index}
+                          style={[styles.manuscriptScrollView, { width }]}
+                          contentContainerStyle={styles.manuscriptContent}
+                          showsVerticalScrollIndicator={false}
+                        >
+                          <TouchableOpacity
+                            style={styles.tappableContent}
+                            onPress={index === currentDuaIndex ? incrementCount : undefined}
+                            activeOpacity={index === currentDuaIndex ? 0.8 : 1}
+                            disabled={index !== currentDuaIndex}
+                          >
+                            {/* Arabic Text */}
+                            {displaySettings.showArabic && (
+                              <View style={styles.arabicSection}>
+                                <Text style={[
+                                  styles.manuscriptArabic, 
+                                  { 
+                                    color: manuscriptColors.ink,
+                                    fontSize: displaySettings.arabicFontSize,
+                                    lineHeight: displaySettings.arabicFontSize * displaySettings.lineHeight,
+                                    textAlign: displaySettings.arabicAlignment,
+                                    fontFamily: displaySettings.fontFamily === 'System' ? 'System' : displaySettings.fontFamily.toLowerCase()
+                                  }
+                                ]}>
+                                  {dua.arabic || 'Arabic text not available'}
+                                </Text>
+                              </View>
+                            )}
+
+                            {/* Divider - only show if multiple sections are visible */}
+                            {(displaySettings.showArabic && (displaySettings.showTransliteration || displaySettings.showTranslation)) && (
+                              <View style={[styles.manuscriptDivider, { backgroundColor: manuscriptColors.border }]} />
+                            )}
+
+                            {/* Transliteration */}
+                            {displaySettings.showTransliteration && (
+                              <View style={styles.textSection}>
+                                <Text style={[
+                                  styles.manuscriptTransliteration, 
+                                  { 
+                                    color: manuscriptColors.lightInk,
+                                    fontSize: displaySettings.transliterationFontSize,
+                                    lineHeight: displaySettings.transliterationFontSize * displaySettings.lineHeight,
+                                    textAlign: displaySettings.textAlignment,
+                                    fontFamily: displaySettings.fontFamily === 'System' ? 'System' : displaySettings.fontFamily.toLowerCase()
+                                  }
+                                ]}>
+                                  {dua.transliteration || 'Transliteration not available'}
+                                </Text>
+                              </View>
+                            )}
+
+                            {/* Translation */}
+                            {displaySettings.showTranslation && (
+                              <View style={styles.textSection}>
+                                <Text style={[
+                                  styles.manuscriptTranslation, 
+                                  { 
+                                    color: manuscriptColors.lightInk,
+                                    fontSize: displaySettings.translationFontSize,
+                                    lineHeight: displaySettings.translationFontSize * displaySettings.lineHeight,
+                                    textAlign: displaySettings.textAlignment,
+                                    fontFamily: displaySettings.fontFamily === 'System' ? 'System' : displaySettings.fontFamily.toLowerCase()
+                                  }
+                                ]}>
+                                  {dua.translation || 'Translation not available'}
+                                </Text>
+                              </View>
+                            )}
+
+                            {/* Reference */}
+                            {displaySettings.showReferences && (
+                              <View style={[styles.referenceSection, { borderTopColor: manuscriptColors.border }]}>
+                                {(dua.fullReference && (dua.id === '1-2' || dua.id === '2-1' || dua.id === '2-2' || dua.id === '2-6' || dua.id === '2-8')) ? (
+                                  <ExpandableText
+                                    text={`Reference: ${dua.reference || 'No reference'}\n\n${dua.fullReference}`}
+                                    numberOfLines={2}
+                                    style={[styles.manuscriptReference, { color: manuscriptColors.brown }]}
+                                    expandStyle={[styles.manuscriptReference, { color: manuscriptColors.brown }]}
+                                    buttonStyle={[styles.learnMoreButton, {
+                                      backgroundColor: manuscriptColors.brown + '15',
+                                      borderColor: manuscriptColors.brown + '30'
+                                    }]}
+                                    textAlign="left"
+                                  />
+                                ) : (
+                                  <Text style={[styles.manuscriptReference, { color: manuscriptColors.brown }]}>
+                                    {dua.reference || 'No reference available'}
+                                  </Text>
+                                )}
+                              </View>
+                            )}
+                          </TouchableOpacity>
+                        </ScrollView>
+                      ))}
+                    </ScrollView>
+                  ) : null;
+                })()
+              )}
+
+              {/* Swipe Hint */}
+              {selectedSubcategory && (
+                (() => {
+                  const allDuas = getAllDuasFromSubcategory(selectedSubcategory);
+                  return allDuas.length > 0 ? (
+                    <View style={styles.swipeIndicatorContainer}>
+                      <Text style={[styles.swipeHint, { color: manuscriptColors.lightInk }]}>
+                        {allDuas.length > 1
+                          ? 'Swipe left/right to navigate • Tap anywhere to count'
+                          : 'Tap anywhere on the screen to count'
+                        }
+                      </Text>
+                    </View>
+                  ) : null;
+                })()
+              )}
+
+              {/* Islamic Counter */}
+              {selectedSubcategory && (
+                (() => {
+                  const allDuas = getAllDuasFromSubcategory(selectedSubcategory);
+                  return allDuas.length > 0 ? (
+                    <View style={[styles.islamicCounterContainer, { borderTopColor: manuscriptColors.border }]}>
+                      {/* Counter Info Row */}
+                      <View style={styles.counterInfoRow}>
+                        <View style={[styles.counterLabelContainer, {
+                          backgroundColor: manuscriptColors.parchment + '80',
+                          borderColor: manuscriptColors.border
+                        }]}>
+                          <Text style={[styles.counterLabelText, { color: manuscriptColors.brown }]}>
+                            Dhikr {currentDuaIndex + 1} of {allDuas.length}
+                          </Text>
+                        </View>
+
+                        <TouchableOpacity
+                          style={styles.islamicCounterButton}
+                          onPress={incrementCount}
+                        >
+                          <LinearGradient
+                            colors={[manuscriptColors.gold, manuscriptColors.darkGold]}
+                            style={[styles.counterButtonGradient, { borderColor: manuscriptColors.brown }]}
+                          >
+                            <Text style={[styles.counterButtonText, { color: manuscriptColors.ink }]}>
+                              {currentCount + 1}
+                            </Text>
+                          </LinearGradient>
+                        </TouchableOpacity>
+
+                        <View style={[styles.counterLabelContainer, {
+                          backgroundColor: manuscriptColors.parchment + '80',
+                          borderColor: manuscriptColors.border
+                        }]}>
+                          <Text style={[styles.counterLabelText, { color: manuscriptColors.brown }]}>
+                            {allDuas[currentDuaIndex]?.repetitions === 1 ? 'Once' : `${allDuas[currentDuaIndex]?.repetitions || 1} times`}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+                  ) : null;
+                })()
+              )}
+            </SafeAreaView>
+          </LinearGradient>
+        )}
+
+        {/* Settings Modal */}
+        <SupplicationSettings
+          visible={showSettings}
+          onClose={() => setShowSettings(false)}
+          settings={displaySettings}
+          onSettingsChange={(settings) => setDisplaySettings(prevSettings => ({
+            ...prevSettings,
+            ...settings as typeof prevSettings
+          }))}
+          manuscriptColors={manuscriptColors}
+        />
+        
+        {/* Reminder Modal */}
+        <ReminderModal
+          visible={showReminderModal}
+          onClose={() => setShowReminderModal(false)}
+          onCreateReminder={async (reminderData) => {
+            try {
+              if (!selectedSubcategory) {
+                console.error('No subcategory selected for reminder');
+                return;
+              }
+              
+              const allDuas = getAllDuasFromSubcategory(selectedSubcategory);
+              const currentDua = allDuas[currentDuaIndex];
+              
+              const supplicationData = {
+                title: selectedSubcategory.name,
+                arabic: currentDua?.arabic,
+                transliteration: currentDua?.transliteration,
+                translation: currentDua?.translation,
+              };
+              
+              const response = await reminderService.createReminder(reminderData, supplicationData);
+              if (response.success) {
+                setShowReminderModal(false);
+                // Show success message or update UI
+                console.log('Reminder created successfully');
+              } else {
+                console.error('Failed to create reminder:', response.error);
+              }
+            } catch (error) {
+              console.error('Error creating reminder:', error);
+            }
+          }}
+          selectedSubcategory={selectedSubcategory}
+          isCreating={false}
+        />
       </Modal>
     </SafeAreaView>
   );
@@ -578,29 +1153,6 @@ const styles = StyleSheet.create({
   categoriesSection: {
     marginBottom: 20,
   },
-  sectionTitle: {
-    fontSize: 12,
-    fontWeight: '600',
-    letterSpacing: 0.5,
-    marginHorizontal: 20,
-    marginBottom: 12,
-  },
-  categoriesScroll: {
-    paddingLeft: 20,
-  },
-  categoryButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 20,
-    marginRight: 12,
-  },
-  categoryText: {
-    fontSize: 14,
-    fontWeight: '500',
-    marginLeft: 8,
-  },
   subCategoriesSection: {
     marginBottom: 20,
   },
@@ -644,6 +1196,12 @@ const styles = StyleSheet.create({
   supplicationsSection: {
     paddingHorizontal: 20,
   },
+  sectionTitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+    marginBottom: 12,
+  },
   manuscriptCard: {
     marginBottom: 12,
     borderRadius: 12,
@@ -662,6 +1220,16 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'flex-start',
     marginBottom: 8,
+  },
+  headerIcons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  bookmarkButtonCard: {
+    padding: 6,
+    borderRadius: 12,
+    borderWidth: 1,
   },
   duaTitle: {
     fontSize: 18,
@@ -730,6 +1298,11 @@ const styles = StyleSheet.create({
     borderBottomWidth: 2,
   },
   closeButton: {
+    padding: 8,
+    borderRadius: 20,
+    borderWidth: 1,
+  },
+  settingsButton: {
     padding: 8,
     borderRadius: 20,
     borderWidth: 1,
@@ -883,6 +1456,36 @@ const styles = StyleSheet.create({
     fontSize: 32,
     fontWeight: 'bold',
   },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  loadingText: {
+    fontSize: 16,
+    fontWeight: '500',
+  },
+  errorContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 40,
+  },
+  errorText: {
+    fontSize: 16,
+    textAlign: 'center',
+    marginBottom: 20,
+  },
+  retryButton: {
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 12,
+  },
+  retryButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '600',
+  },
   learnMoreButton: {
     borderWidth: 1,
     borderRadius: 12,
@@ -904,4 +1507,48 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginLeft: 8,
   },
-}); 
+  tabNavigation: {
+    paddingHorizontal: 20,
+    marginBottom: 20,
+  },
+  tabContainer: {
+    flexDirection: 'row',
+    borderRadius: 12,
+    padding: 4,
+    borderWidth: 1,
+  },
+  tabButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    gap: 6,
+  },
+  activeTabButton: {
+  },
+  tabButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  tabButtonContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  collectionCounter: {
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+    borderWidth: 1,
+  },
+  collectionCounterText: {
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 14,
+  },
+});

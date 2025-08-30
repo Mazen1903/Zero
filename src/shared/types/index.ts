@@ -20,6 +20,8 @@ export type {
 // Supplications types
 export type {
   Dua,
+  DuaSubcategory,
+  DuaSubSubCategory, // Add this new type
   ZikrSeries,
   ZikrCategory,
 } from './supplications';
@@ -54,4 +56,4 @@ export type {
   UserFollowing,
   FeedPreferencesResponse,
   PostCategoriesResponse,
-} from './community'; 
+} from './community';
